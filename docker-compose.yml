@@ -1,0 +1,229 @@
+# ISSE-12 - agriculture de précision
+# lancement : docker compose up -d --build
+#
+# Spark UI :8080 | Jupyter :8888 | MinIO :9001 (admin/password) | Airflow :8082 (admin/admin)
+# Dashboard :8501 | Kafka UI :8081 (docker compose --profile tools up -d)
+
+services:
+
+  # kafka
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    hostname: kafka
+    ports:
+      - "9092:9092"            # accès depuis l'hôte
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"          # mode KRaft : pas de ZooKeeper
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:29092,PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:29093"
+      # 29092 entre conteneurs, 9092 depuis l'hôte
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"           # les topics sont créés par kafka-init
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: "-Xms512m -Xmx512m"               # économise la RAM
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:29092 --list > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  # crée les topics puis s'arrête
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic sol.raw --partitions 3 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic sol     --partitions 3 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists --topic sol.dlq --partitions 1 --replication-factor 1
+        kafka-topics --bootstrap-server kafka:29092 --list
+
+  # simulateur : 6 parcelles -> sol.raw
+  simulator:
+    build: ./simulator
+    image: isse12-python
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: sol.raw
+      PARCELS_FILE: /data/parcels_ref.csv
+      INTERVAL_SECONDS: "2"        # 1 tick toutes les 2 s
+      SIM_STEP_MINUTES: "30"       # = 30 min simulées
+      SIM_START: "2026-11-20T00:00:00Z"
+      BAD_RATE: "0.02"             # 2 % de messages faux (test DLQ)
+    volumes:
+      - ./data:/data:ro
+    command: ["python", "simulator.py"]
+
+  # validateur : sol.raw -> sol / sol.dlq
+  validator:
+    build: ./simulator
+    image: isse12-python
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+    command: ["python", "validator.py"]
+
+  # kafka ui (optionnel)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    profiles: ["tools"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "8081:8080"                # 8080 déjà pris par spark
+    environment:
+      KAFKA_CLUSTERS_0_NAME: isse12
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+
+  # minio + spark
+  minio:
+    image: cgr.dev/chainguard/minio:latest      # minio/minio n'est plus publiée
+    hostname: minio
+    user: "0:0"
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    ports:
+      - "9000:9000"                # API S3
+      - "9001:9001"                # console web
+    volumes:
+      - minio_data:/data
+
+  # image spark construite une seule fois (ici), réutilisée par worker et jupyter
+  spark-master:
+    build: .
+    image: isse12-spark:3.5.1
+    pull_policy: never
+    hostname: spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+      --host spark-master --port 7077 --webui-port 8080
+    ports:
+      - "7077:7077"
+      - "8080:8080"
+
+  spark-worker:
+    image: isse12-spark:3.5.1
+    pull_policy: never
+    hostname: spark-worker
+    depends_on:
+      - spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+      spark://spark-master:7077
+    environment:
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
+
+  jupyter:
+    image: isse12-spark:3.5.1
+    pull_policy: never
+    hostname: jupyter
+    depends_on:
+      - spark-master
+      - spark-worker
+      - minio
+      - kafka
+    command: >
+      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
+      --ServerApp.token= --ServerApp.password=
+    ports:
+      - "8888:8888"
+      - "4040:4040"
+    volumes:
+      - ./notebook:/opt/spark-notebooks
+      - ./spark:/opt/spark-jobs        # jobs spark
+      - ./data:/opt/spark-data
+    working_dir: /opt/spark-notebooks
+    environment:
+      SPARK_MASTER: spark://spark-master:7077
+      DRIVER_HOST: jupyter
+      KAFKA_BOOTSTRAP: kafka:29092
+      MINIO_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      PYTHONDONTWRITEBYTECODE: "1"     # pas de __pycache__ root sur l'hôte
+
+  # airflow + dashboard
+  # airflow est construit sur l'image spark : les tâches lancent les jobs directement
+  airflow:
+    build:
+      context: ./airflow
+      additional_contexts:
+        spark-base: service:spark-master   # image spark d'abord
+    image: isse12-airflow:2.10.5
+    pull_policy: never
+    hostname: airflow                      # driver spark
+    depends_on:
+      - spark-master
+      - spark-worker
+      - minio
+      - kafka
+    ports:
+      - "8082:8080"                        # 8080 et 8081 déjà pris
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./spark:/opt/spark-jobs
+      - ./data:/opt/spark-data:ro
+      - airflow_data:/opt/airflow          # base sqlite + logs
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+      AIRFLOW__WEBSERVER__WORKERS: "1"     # moins de RAM
+      AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: "30"
+      # config des jobs spark
+      SPARK_MASTER: spark://spark-master:7077
+      DRIVER_HOST: airflow
+      SPARK_PROGRESS: "false"
+      KAFKA_BOOTSTRAP: kafka:29092
+      MINIO_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      DATA_DIR: /opt/spark-data
+      PYTHONDONTWRITEBYTECODE: "1"
+
+  # dashboard : lit la couche gold dans minio
+  dashboard:
+    build: ./dashboard
+    image: isse12-dashboard
+    depends_on:
+      - minio
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./dashboard:/app                   # rechargement auto de app.py
+    environment:
+      MINIO_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      LAKE_BUCKET: datalakebigdata
+
+volumes:
+  kafka_data:
+  minio_data:
+  airflow_data:
