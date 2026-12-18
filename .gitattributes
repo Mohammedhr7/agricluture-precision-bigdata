@@ -1,0 +1,7 @@
+# fins de ligne LF (windows + linux)
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.pdf binary

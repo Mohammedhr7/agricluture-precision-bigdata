@@ -1,0 +1,23 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Notebooks / IDE / OS
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Secrets et logs
+.env
+kaggle.json
+*.log
+
+# Sorties locales de Spark
+spark-warehouse/
+metastore_db/
+derby.log
